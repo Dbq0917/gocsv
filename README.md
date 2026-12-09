@@ -179,6 +179,55 @@ approach requires changing the process-wide `SetCSVReader` configuration.
 For a CSV without a header row, use `UnmarshalToCallbackWithoutHeaders`.
 It maps columns by struct field order and calls the callback for the first record as well.
 
+Tolerant decoding: isolate bad rows instead of rejecting the whole file
+---
+
+The standard `Unmarshal` path fails the entire file on the first row with the
+wrong number of columns. `UnmarshalTolerant` instead isolates each bad row,
+keeps every good row, and reports each bad row with the physical line number
+it starts on (the header is line 1, and every physical line of a quoted
+multi-line field counts).
+
+A row is bad when:
+
+- it has more or fewer fields than the header row (`ErrRowFieldCount`),
+- it cannot be parsed as CSV and the reader resynchronized on the next row
+  (`ErrMalformedRow`),
+- a field cannot be converted to the target struct type (the original
+  conversion error is kept).
+
+When more than 10% of the rows are bad, the whole file is rejected with a
+`*BadRowRatioError` and no rows are returned, so a partial file can never be
+consumed as if it were complete. Exactly 10% is accepted. The threshold is
+configurable with `WithMaxBadRowRatio`.
+
+```go
+type ReconcileRow struct {
+	ID     int    `csv:"id"`
+	Name   string `csv:"name"`
+	Amount int    `csv:"amount"`
+}
+
+var rows []ReconcileRow
+report, err := gocsv.UnmarshalTolerant(file, &rows)
+if err != nil {
+	// A *BadRowRatioError means too many rows were bad; a fatal parse error
+	// (for example an unterminated quote that consumes the rest of the file)
+	// is returned directly.
+	log.Fatal(err)
+}
+fmt.Println("total:", report.Rows, "good:", report.GoodRows, "bad:", report.BadRows)
+for _, rowErr := range report.RowErrors {
+	// rowErr.Line is the physical line number, rowErr.Column is 1-based.
+	log.Printf("skipping line %d: %v", rowErr.Line, rowErr)
+}
+```
+
+Use `WithBadRowHandler` to observe or suppress bad rows while decoding, and
+`UnmarshalTolerantDecoder` with a custom `SimpleDecoder`. When the underlying
+reader is an `*encoding/csv.Reader`, `FieldsPerRecord` is set to `-1`
+automatically so width mismatches can be handled row by row.
+
 Customizable CSV Reader / Writer
 ---
 
