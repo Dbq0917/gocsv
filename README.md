@@ -161,6 +161,48 @@ type Bar struct {
 
 produces columns `a, b, x`.
 
+Row-level errors and resilient imports
+---
+
+A single bad cell must never turn a whole column into zero values or poison the
+rows that follow. Header matching is case-insensitive as a fallback, so an
+exported `ID,QTY,PRICE` header still maps to `csv:"id"`, `csv:"qty"` and
+`csv:"price"` fields. Integer and unsigned integer cells also accept grouping
+commas: `"1,234"` decodes to `1234`.
+
+Use `UnmarshalWithRowErrors` (or `UnmarshalStringWithRowErrors`,
+`UnmarshalBytesWithRowErrors`, `UnmarshalToChanWithRowErrors`) to keep decoding
+when a cell cannot be converted. The invalid record is skipped entirely, while
+every other record is still decoded and appended. The handler receives a
+`RowError` describing each bad cell with its file line, column number, header
+name, struct field and the original cell text:
+
+```go
+
+type Delivery struct {
+    ID    string `csv:"id"`
+    QTY   int    `csv:"qty"`
+    PRICE int    `csv:"price"`
+}
+
+var deliveries []Delivery
+err := gocsv.UnmarshalStringWithRowErrors(content, func(rowErr *gocsv.RowError) error {
+    for _, fe := range rowErr.Fields {
+        // fe.Line, fe.Column, fe.Header, fe.Field and fe.Value pinpoint the cell.
+        log.Printf("skip line %d: column %s (%d) value %q rejected: %v",
+            fe.Line, fe.Header, fe.Column, fe.Value, fe.Err)
+    }
+    return nil // returning a non-nil error aborts the whole import
+}, &deliveries)
+
+```
+
+`RowError` wraps the original conversion error, so `errors.Is(err, strconv.ErrSyntax)`
+and `errors.As` keep working. The streaming `Unmarshaller` offers the same
+behavior through `NewUnmarshallerWithRowErrors`. The plain `Unmarshal` and
+`UnmarshalWithErrorHandler` functions keep their existing fail-fast semantics and
+`csv.ParseError` shape unchanged.
+
 Sanitizing values before decoding
 ---
 

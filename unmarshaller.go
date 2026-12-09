@@ -2,6 +2,7 @@ package gocsv
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"reflect"
 )
@@ -15,6 +16,8 @@ type Unmarshaller struct {
 	MismatchedStructFields []string
 	outType                reflect.Type
 	out                    interface{}
+	rowErrHandler          RowErrorHandler
+	line                   int
 }
 
 // NewUnmarshaller creates an unmarshaller from a csv.Reader and a struct.
@@ -33,25 +36,50 @@ func NewUnmarshaller(reader *csv.Reader, out interface{}) (*Unmarshaller, error)
 	return um, nil
 }
 
-// Read returns an interface{} whose runtime type is the same as the struct that
-// was used to create the Unmarshaller.
-func (um *Unmarshaller) Read() (interface{}, error) {
-	row, err := um.reader.Read()
+// NewUnmarshallerWithRowErrors creates an Unmarshaller whose Read method skips
+// records containing unparseable cells and reports each skipped record, with
+// line/column/header/original value details, to rowErrHandler.
+func NewUnmarshallerWithRowErrors(reader *csv.Reader, out interface{}, rowErrHandler RowErrorHandler) (*Unmarshaller, error) {
+	um, err := NewUnmarshaller(reader, out)
 	if err != nil {
 		return nil, err
 	}
-	return um.unmarshalRow(row, nil)
+	um.rowErrHandler = rowErrHandler
+	return um, nil
+}
+
+// Read returns an interface{} whose runtime type is the same as the struct that
+// was used to create the Unmarshaller.
+func (um *Unmarshaller) Read() (interface{}, error) {
+	for {
+		row, err := um.reader.Read()
+		if err != nil {
+			return nil, err
+		}
+		um.line++
+		value, err := um.unmarshalRow(row, nil)
+		if err != nil && um.rowErrHandler != nil && errors.Is(err, errRowSkipped) {
+			continue
+		}
+		return value, err
+	}
 }
 
 // ReadUnmatched is same as Read(), but returns a map of the columns that didn't match a field in the struct
 func (um *Unmarshaller) ReadUnmatched() (interface{}, map[string]string, error) {
-	row, err := um.reader.Read()
-	if err != nil {
-		return nil, nil, err
+	for {
+		row, err := um.reader.Read()
+		if err != nil {
+			return nil, nil, err
+		}
+		um.line++
+		unmatched := make(map[string]string)
+		value, err := um.unmarshalRow(row, unmatched)
+		if err != nil && um.rowErrHandler != nil && errors.Is(err, errRowSkipped) {
+			continue
+		}
+		return value, unmatched, err
 	}
-	unmatched := make(map[string]string)
-	value, err := um.unmarshalRow(row, unmatched)
-	return value, unmatched, err
 }
 
 // validate ensures that a struct was used to create the Unmarshaller, and validates
@@ -108,6 +136,8 @@ func (um *Unmarshaller) unmarshalRow(row []string, unmatched map[string]string) 
 		concreteOutType = concreteOutType.Elem()
 	}
 	outValue := createNewOutInner(isPointer, concreteOutType)
+	var rowErr *RowError
+	line := um.line + 1 // header occupies line 1
 	for j, csvColumnContent := range row {
 		if j < len(um.fieldInfoMap) && um.fieldInfoMap[j] != nil {
 			fieldInfo := um.fieldInfoMap[j]
@@ -116,14 +146,30 @@ func (um *Unmarshaller) unmarshalRow(row []string, unmatched map[string]string) 
 				value = fieldInfo.defaultValue
 			}
 			if err := setInnerField(&outValue, isPointer, fieldInfo.IndexChain, value, fieldInfo.omitEmpty); err != nil { // Set field of struct
-				return nil, fmt.Errorf("cannot assign field at %v to %s through index chain %v: %v", j, outValue.Type(), fieldInfo.IndexChain, err)
+				if um.rowErrHandler == nil {
+					return nil, fmt.Errorf("cannot assign field at %v to %s through index chain %v: %v", j, outValue.Type(), fieldInfo.IndexChain, err)
+				}
+				header := um.Headers[j]
+				rowErr = appendFieldError(rowErr, line, j+1, header, fieldInfo.getFirstKey(), csvColumnContent, err)
 			}
 		} else if unmatched != nil && j < len(um.Headers) {
 			unmatched[um.Headers[j]] = csvColumnContent
 		}
 	}
+	if rowErr != nil {
+		if handlerErr := um.rowErrHandler(rowErr); handlerErr != nil {
+			return nil, handlerErr
+		}
+		// Signal the caller that this record was skipped without exposing a
+		// partially decoded struct.
+		return nil, errRowSkipped
+	}
 	return outValue.Interface(), nil
 }
+
+// errRowSkipped marks a record that failed validation and was reported through
+// the row error handler; Read automatically advances to the next record.
+var errRowSkipped = errors.New("row skipped due to invalid field(s)")
 
 // RenormalizeHeaders will remap the header names based on the headerNormalizer.
 // This can be used to map a CSV to a struct where the CSV header names do not match in the file but a mapping is known

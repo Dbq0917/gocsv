@@ -144,7 +144,118 @@ func readTo(decoder Decoder, out interface{}) error {
 	return readToWithErrorHandler(decoder, nil, out)
 }
 
+// decodeOptions controls how a decode loop reacts to cells that cannot be
+// converted. The legacy error handler keeps the historical abort/continue
+// semantics; rowErrHandler instead collects every bad cell of a record into a
+// RowError, skips that record and keeps decoding the remaining rows.
+type decodeOptions struct {
+	errHandler    ErrorHandler
+	rowErrHandler RowErrorHandler
+}
+
+// headerLabel records the mapping between a CSV column and the struct field it
+// populates, keeping the original header text for error reporting.
+type headerLabel struct {
+	field  *fieldInfo
+	header string
+}
+
+// buildHeaderLabels resolves every CSV column to its struct field. Columns
+// without a matching field are left as nil entries.
+func buildHeaderLabels(headers []string, structInfo *structInfo) map[int]headerLabel {
+	labels := make(map[int]headerLabel, len(structInfo.Fields))
+	headerCount := map[string]int{}
+	for i, csvColumnHeader := range headers {
+		curHeaderCount := headerCount[csvColumnHeader]
+		if fieldInfo := getCSVFieldPosition(csvColumnHeader, structInfo, curHeaderCount); fieldInfo != nil {
+			labels[i] = headerLabel{field: fieldInfo, header: headers[i]}
+			if ShouldAlignDuplicateHeadersWithStructFieldOrder {
+				curHeaderCount++
+				headerCount[csvColumnHeader] = curHeaderCount
+			}
+		}
+	}
+	return labels
+}
+
+// decodeRow fills outInner from csvRow. When rowErrHandler is configured, every
+// unparseable cell is reported as a FieldError and the caller can skip the
+// whole record while the rest of the file keeps decoding. Otherwise the legacy
+// *csv.ParseError and ErrorHandler behavior is preserved.
+func decodeRow(csvRow []string, headers []string, labels map[int]headerLabel,
+	outInner *reflect.Value, outInnerWasPointer bool, line int, opts decodeOptions) (rowErr *RowError, fatal error) {
+
+	objectIface := outInner.Interface()
+	if !outInnerWasPointer {
+		objectIface = outInner.Addr().Interface()
+	}
+	fieldTypeUnmarshallerWithKeys, withFieldsOK := objectIface.(TypeUnmarshalCSVWithFields)
+
+	for j, csvColumnContent := range csvRow {
+		if withFieldsOK {
+			// Extra columns have no header to pass to the custom unmarshaler.
+			if j >= len(headers) {
+				continue
+			}
+			if err := fieldTypeUnmarshallerWithKeys.UnmarshalCSVWithFields(headers[j], csvColumnContent); err != nil {
+				if opts.rowErrHandler != nil {
+					rowErr = appendFieldError(rowErr, line, j+1, headers[j], headers[j], csvColumnContent, err)
+					continue
+				}
+				parseError := parseFieldError(err, line, j+1)
+				if opts.errHandler == nil || !opts.errHandler(parseError) {
+					return nil, parseError
+				}
+			}
+			continue
+		}
+
+		label, ok := labels[j] // Position found accordingly to header name
+		if !ok {
+			continue
+		}
+		fieldInfo := label.field
+		value := csvColumnContent
+		if value == "" {
+			value = fieldInfo.defaultValue
+		}
+		if err := setInnerField(outInner, outInnerWasPointer, fieldInfo.IndexChain, value, fieldInfo.omitEmpty); err != nil {
+			if opts.rowErrHandler != nil {
+				rowErr = appendFieldError(rowErr, line, j+1, label.header, fieldInfo.getFirstKey(), csvColumnContent, err)
+				continue
+			}
+			parseError := parseFieldError(err, line, j+1)
+			if opts.errHandler == nil || !opts.errHandler(parseError) {
+				return nil, parseError
+			}
+		}
+	}
+
+	if rowErr != nil && opts.rowErrHandler != nil {
+		if handlerErr := opts.rowErrHandler(rowErr); handlerErr != nil {
+			return rowErr, handlerErr
+		}
+	}
+	return rowErr, nil
+}
+
+func appendFieldError(rowErr *RowError, line, column int, header, field, value string, err error) *RowError {
+	if rowErr == nil {
+		rowErr = &RowError{Line: line}
+	}
+	rowErr.Fields = append(rowErr.Fields, asFieldError(err, line, column, header, field, value))
+	return rowErr
+}
+
 func readToWithErrorHandler(decoder Decoder, errHandler ErrorHandler, out interface{}) error {
+	return readToWithOptions(decoder, decodeOptions{errHandler: errHandler}, out)
+}
+
+func readToWithRowErrors(decoder Decoder, rowErrHandler RowErrorHandler, out interface{}) error {
+	return readToWithOptions(decoder, decodeOptions{rowErrHandler: rowErrHandler}, out)
+}
+
+func readToWithOptions(decoder Decoder, opts decodeOptions, out interface{}) error {
 	outValue, outType := getConcreteReflectValueAndType(out) // Get the concrete type (not pointer) (Slice<?> or Array<?>)
 	if err := ensureOutType(outType); err != nil {
 		return err
@@ -174,19 +285,7 @@ func readToWithErrorHandler(decoder Decoder, errHandler ErrorHandler, out interf
 	headers := normalizeHeaders(csvRows[0])
 	body := csvRows[1:]
 
-	csvHeadersLabels := make(map[int]*fieldInfo, len(outInnerStructInfo.Fields)) // Used to store the correspondance header <-> position in CSV
-
-	headerCount := map[string]int{}
-	for i, csvColumnHeader := range headers {
-		curHeaderCount := headerCount[csvColumnHeader]
-		if fieldInfo := getCSVFieldPosition(csvColumnHeader, outInnerStructInfo, curHeaderCount); fieldInfo != nil {
-			csvHeadersLabels[i] = fieldInfo
-			if ShouldAlignDuplicateHeadersWithStructFieldOrder {
-				curHeaderCount++
-				headerCount[csvColumnHeader] = curHeaderCount
-			}
-		}
-	}
+	csvHeadersLabels := buildHeaderLabels(headers, outInnerStructInfo)
 
 	if FailIfUnmatchedStructTags {
 		if err := maybeMissingStructFields(outInnerStructInfo.Fields, headers); err != nil {
@@ -199,54 +298,36 @@ func readToWithErrorHandler(decoder Decoder, errHandler ErrorHandler, out interf
 		}
 	}
 
+	validRows := 0
 	for i, csvRow := range body {
 		outInner := createNewOutInner(outInnerWasPointer, outInnerType)
-		objectIface := outInner.Interface()
-		if !outInnerWasPointer {
-			objectIface = outInner.Addr().Interface()
+		line := i + 2 // account for the header row and 0-based indexing
+		rowErr, fatal := decodeRow(csvRow, headers, csvHeadersLabels, &outInner, outInnerWasPointer, line, opts)
+		if fatal != nil {
+			return fatal
 		}
-		fieldTypeUnmarshallerWithKeys, withFieldsOK := objectIface.(TypeUnmarshalCSVWithFields)
-		for j, csvColumnContent := range csvRow {
-			if withFieldsOK {
-				// Extra columns have no header to pass to the custom unmarshaler.
-				if j >= len(headers) {
-					continue
-				}
-				if err := fieldTypeUnmarshallerWithKeys.UnmarshalCSVWithFields(headers[j], csvColumnContent); err != nil {
-					parseError := csv.ParseError{
-						Line:   i + 2, //add 2 to account for the header & 0-indexing of arrays
-						Column: j + 1,
-						Err:    err,
-					}
-					return &parseError
-				}
-				continue
-			}
-
-			if fieldInfo, ok := csvHeadersLabels[j]; ok { // Position found accordingly to header name
-				value := csvColumnContent
-				if value == "" {
-					value = fieldInfo.defaultValue
-				}
-				if err := setInnerField(&outInner, outInnerWasPointer, fieldInfo.IndexChain, value, fieldInfo.omitEmpty); err != nil { // Set field of struct
-					parseError := csv.ParseError{
-						Line:   i + 2, //add 2 to account for the header & 0-indexing of arrays
-						Column: j + 1,
-						Err:    err,
-					}
-					if errHandler == nil || !errHandler(&parseError) {
-						return &parseError
-					}
-				}
-			}
+		if rowErr != nil {
+			// Invalid record: skip it entirely so no half-decoded or zero row leaks.
+			continue
 		}
-
-		outValue.Index(i).Set(outInner)
+		outValue.Index(validRows).Set(outInner)
+		validRows++
+	}
+	if outValue.Kind() == reflect.Slice && outValue.Len() != validRows {
+		outValue.SetLen(validRows)
 	}
 	return nil
 }
 
 func readEach(decoder SimpleDecoder, errHandler ErrorHandler, c interface{}) error {
+	return readEachWithOptions(decoder, decodeOptions{errHandler: errHandler}, c)
+}
+
+func readEachWithRowErrors(decoder SimpleDecoder, rowErrHandler RowErrorHandler, c interface{}) error {
+	return readEachWithOptions(decoder, decodeOptions{rowErrHandler: rowErrHandler}, c)
+}
+
+func readEachWithOptions(decoder SimpleDecoder, opts decodeOptions, c interface{}) error {
 	outValue, outType := getConcreteReflectValueAndType(c) // Get the concrete type (not pointer)
 	if outType.Kind() != reflect.Chan {
 		return fmt.Errorf("cannot use %v with type %s, only channel supported", c, outType)
@@ -270,18 +351,7 @@ func readEach(decoder SimpleDecoder, errHandler ErrorHandler, c interface{}) err
 	if len(outInnerStructInfo.Fields) == 0 {
 		return ErrNoStructTags
 	}
-	csvHeadersLabels := make(map[int]*fieldInfo, len(outInnerStructInfo.Fields)) // Used to store the correspondance header <-> position in CSV
-	headerCount := map[string]int{}
-	for i, csvColumnHeader := range headers {
-		curHeaderCount := headerCount[csvColumnHeader]
-		if fieldInfo := getCSVFieldPosition(csvColumnHeader, outInnerStructInfo, curHeaderCount); fieldInfo != nil {
-			csvHeadersLabels[i] = fieldInfo
-			if ShouldAlignDuplicateHeadersWithStructFieldOrder {
-				curHeaderCount++
-				headerCount[csvColumnHeader] = curHeaderCount
-			}
-		}
-	}
+	csvHeadersLabels := buildHeaderLabels(headers, outInnerStructInfo)
 	if err := maybeMissingStructFields(outInnerStructInfo.Fields, headers); err != nil {
 		if FailIfUnmatchedStructTags {
 			return err
@@ -302,49 +372,14 @@ func readEach(decoder SimpleDecoder, errHandler ErrorHandler, c interface{}) err
 			return err
 		}
 		outInner := createNewOutInner(outInnerWasPointer, outInnerType)
-		objectIface := outInner.Interface()
-		if !outInnerWasPointer {
-			objectIface = outInner.Addr().Interface()
+		rowErr, fatal := decodeRow(line, headers, csvHeadersLabels, &outInner, outInnerWasPointer, i+2, opts)
+		if fatal != nil {
+			return fatal
 		}
-		fieldTypeUnmarshallerWithKeys, withFieldsOK := objectIface.(TypeUnmarshalCSVWithFields)
-		for j, csvColumnContent := range line {
-
-			if withFieldsOK {
-				// Extra columns have no header to pass to the custom unmarshaler.
-				if j >= len(headers) {
-					continue
-				}
-				if err := fieldTypeUnmarshallerWithKeys.UnmarshalCSVWithFields(headers[j], csvColumnContent); err != nil {
-					parseError := csv.ParseError{
-						Line:   i + 2, //add 2 to account for the header & 0-indexing of arrays
-						Column: j + 1,
-						Err:    err,
-					}
-					return &parseError
-				}
-
-				continue
-			}
-
-			if fieldInfo, ok := csvHeadersLabels[j]; ok { // Position found accordingly to header name
-
-				value := csvColumnContent
-				if value == "" {
-					value = fieldInfo.defaultValue
-				}
-
-				if err := setInnerField(&outInner, outInnerWasPointer, fieldInfo.IndexChain, value, fieldInfo.omitEmpty); err != nil { // Set field of struct
-					parseError := &csv.ParseError{
-						Line:   i + 2, //add 2 to account for the header & 0-indexing of arrays
-						Column: j + 1,
-						Err:    err,
-					}
-
-					if errHandler == nil || !errHandler(parseError) {
-						return parseError
-					}
-				}
-			}
+		if rowErr != nil {
+			// Bad record: do not send a partially decoded value downstream.
+			i++
+			continue
 		}
 
 		outValue.Send(outInner)
@@ -496,6 +531,18 @@ func getCSVFieldPosition(key string, structInfo *structInfo, curHeaderCount int)
 	matchedFieldCount := 0
 	for _, field := range structInfo.Fields {
 		if field.matchesKey(key) {
+			if matchedFieldCount >= curHeaderCount {
+				return &field
+			}
+			matchedFieldCount++
+		}
+	}
+	// Fallback: headers may differ only in case (ID vs id). Rescuing them here
+	// prevents an entire numeric column from staying at its zero value without
+	// any error. Exact matches above always win over this fallback.
+	matchedFieldCount = 0
+	for _, field := range structInfo.Fields {
+		if field.matchesKeyFold(key) {
 			if matchedFieldCount >= curHeaderCount {
 				return &field
 			}

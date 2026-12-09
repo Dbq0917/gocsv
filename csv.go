@@ -250,6 +250,27 @@ func UnmarshalWithErrorHandler(in io.Reader, errHandle ErrorHandler, out interfa
 	return readToWithErrorHandler(newSimpleDecoderFromReader(in), errHandle, out)
 }
 
+// UnmarshalWithRowErrors parses the CSV into out, which must be a pointer to a
+// slice or array. Records containing cells that cannot be converted are not
+// decoded into out at all; rowErrHandler is invoked once per invalid record
+// with the file line, column, header and original text of every bad cell. All
+// other records are decoded normally, so one bad row never silences the rest of
+// the file. If rowErrHandler returns an error, decoding stops and that error is
+// returned.
+func UnmarshalWithRowErrors(in io.Reader, rowErrHandler RowErrorHandler, out interface{}) error {
+	return readToWithRowErrors(newSimpleDecoderFromReader(in), rowErrHandler, out)
+}
+
+// UnmarshalStringWithRowErrors is UnmarshalWithRowErrors for a CSV string.
+func UnmarshalStringWithRowErrors(in string, rowErrHandler RowErrorHandler, out interface{}) error {
+	return UnmarshalWithRowErrors(strings.NewReader(in), rowErrHandler, out)
+}
+
+// UnmarshalBytesWithRowErrors is UnmarshalWithRowErrors for CSV bytes.
+func UnmarshalBytesWithRowErrors(in []byte, rowErrHandler RowErrorHandler, out interface{}) error {
+	return UnmarshalWithRowErrors(bytes.NewReader(in), rowErrHandler, out)
+}
+
 // UnmarshalWithoutHeaders parses the CSV from the reader in the interface.
 func UnmarshalWithoutHeaders(in io.Reader, out interface{}) error {
 	return readToWithoutHeaders(newSimpleDecoderFromReader(in), out)
@@ -325,6 +346,17 @@ func UnmarshalToChanWithErrorHandler(in io.Reader, errorHandler ErrorHandler, c 
 		return fmt.Errorf("goscv: channel is %v", c)
 	}
 	return readEach(newSimpleDecoderFromReader(in), errorHandler, c)
+}
+
+// UnmarshalToChanWithRowErrors streams every valid record into c. Invalid
+// records are skipped and reported through rowErrHandler with full cell
+// details (line, column, header and original value); they are never sent to c.
+// A non-nil error from rowErrHandler aborts decoding and is returned.
+func UnmarshalToChanWithRowErrors(in io.Reader, rowErrHandler RowErrorHandler, c interface{}) error {
+	if c == nil {
+		return fmt.Errorf("goscv: channel is %v", c)
+	}
+	return readEachWithRowErrors(newSimpleDecoderFromReader(in), rowErrHandler, c)
 }
 
 // UnmarshalToChanWithoutHeaders parses the CSV from the reader and send each value in the chan c.

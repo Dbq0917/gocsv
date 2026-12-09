@@ -121,6 +121,18 @@ func toBool(in interface{}) (bool, error) {
 	return false, fmt.Errorf("No known conversion from " + inValue.Type().String() + " to bool")
 }
 
+// stripThousandsSeparators removes grouping commas from an integer cell, so a
+// value such as "1,234" decodes to 1234 instead of failing or silently
+// becoming zero. Only commas are removed; a decimal point and everything after
+// it are left for the existing truncation logic, and any other malformed input
+// still fails when strconv parses the result.
+func stripThousandsSeparators(s string) string {
+	if strings.IndexByte(s, ',') < 0 {
+		return s
+	}
+	return strings.ReplaceAll(s, ",", "")
+}
+
 func toInt(in interface{}) (int64, error) {
 	inValue := reflect.ValueOf(in)
 
@@ -130,6 +142,7 @@ func toInt(in interface{}) (int64, error) {
 		if s == "" {
 			return 0, nil
 		}
+		s = stripThousandsSeparators(s)
 		out := strings.SplitN(s, ".", 2)
 		// base 10, not 0: a CSV field is data, not a Go literal
 		return strconv.ParseInt(out[0], 10, 64)
@@ -157,6 +170,7 @@ func toUint(in interface{}) (uint64, error) {
 		if s == "" {
 			return 0, nil
 		}
+		s = stripThousandsSeparators(s)
 
 		// support the float input
 		if strings.Contains(s, ".") {

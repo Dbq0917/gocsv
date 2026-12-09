@@ -41,6 +41,19 @@ func (f fieldInfo) matchesKey(key string) bool {
 	return false
 }
 
+// matchesKeyFold is the case-insensitive fallback used when no field matches a
+// header exactly. Supplier exports frequently change header case (ID vs id);
+// exact and normalizer-driven matches always take precedence, this only rescues
+// headers that would otherwise leave a whole column silently unmapped.
+func (f fieldInfo) matchesKeyFold(key string) bool {
+	for _, k := range f.keys {
+		if strings.EqualFold(strings.TrimSpace(key), k) || strings.EqualFold(removeZeroWidthChars(key), k) {
+			return true
+		}
+	}
+	return false
+}
+
 // zwchs is Zero Width Characters map
 var zwchs = map[rune]struct{}{
 	'\u200B': {}, // zero width space (U+200B)
